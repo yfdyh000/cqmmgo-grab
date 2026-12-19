@@ -669,30 +669,33 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
     end
   end
 
-  local function queue_threadview_api(fid, tid, from_page, to_page)
-    -- Browser-facing variant of /api/app/getThreadView works without a
-    -- token; SOURCE=browser is the only token-free value (others or its
-    -- absence return error 1000005). Same floors as JSON; grabbed for
-    -- every thread, all pages: once the site is offline there is no
-    -- retry, so each thread is archived in both representations.
-    -- VOLUME (measured 2026-12-19, tid 175901327818956970): perPage=100
-    -- is ACCEPTED by the server (per_page echoes 100; max_page is
-    -- rescaled by total floors — a 2760-floor thread reports max_page 28:
-    -- pages 1..27 × 100 floors + last page 45, floor field is explicit
-    -- (2701..2745); count 2760 vs last floor 2745 = 15 deleted floors)
-    -- → 100 API pages × 100 floors = 10,000 floors reachable per thread,
-    -- 6.7x what the stock wap frontend loads (it scrolls perPage=15 and
-    -- stops at page 100 ≈ 1500 floors). Response is ~3.6 KB/floor
-    -- (fields: tid/pid/category/subject/author/created_at/updated_at/
-    -- avatar (avatar2 URLs — discovered automatically)/message + a
-    -- numeric per-floor "open_captcha" flag, all-0 in sample, semantics
-    -- unconfirmed); last-page updated_at verified fresh (2026-12-12).
-    -- API path is NOT dun-gated (28 rapid pages: zero captcha strings;
-    -- only TCP-level drops under burst, retried).
+  local function queue_threadview_api(fid, tid, seq, from_page, to_page)
+    -- TWO PARALLEL API SEQUENCES per thread (user decision 2026-12-19):
+    --   seq=1000: data-complete (perPage=1000 VERIFIED stable 200 xN;
+    --     a 2760-floor thread = 3 pages with CONTINUOUS floor coverage:
+    --     page1 floors 1..1000, page2 1004..2000, page3 2003..2760 —
+    --     gaps are deleted floors; 505 items/response cap confirmed
+    --     benign). 3 pages cover what perPage=100 needed 28 for.
+    --   seq=15:  replay-compatible (the stock wap frontend XHRs
+    --     perPage=15; without this sequence the replayed page's
+    --     scroll-load finds no matching WARC entries and the archived
+    --     page loses its floors). Floor sets duplicate each other; kept
+    --     separate because the replay matcher compares full URLs
+    --     including perPage. Chained per response, stops at the site's
+    --     100-page gate (empty 82B response at page 101+).
+    -- VOLUME (measured 2026-12-19, tid 175901327818956970): perPage is
+    -- freely interchangeable (floor-set proof: 2x perPage=100 == 1x
+    -- perPage=200, identical 137-floor and pid sets; "missing" items
+    -- within a page's floor range are deleted floors, not truncation).
+    -- perPage=1000 verified stable (per_page echoes 1000, max_page 3,
+    -- 505 items page 1, last-page updated_at fresh 2026-12-12, ~3.4
+    -- KB/floor; API path NOT dun-gated — zero captcha strings in any
+    -- response). perPage 2000 -> TCP timeout, 3000/10000 -> 504 gateway
+    -- (items/response capped ~505 server-side regardless of perPage).
     for p = from_page, to_page do
       check(SITE .. "/api/app/getThreadView?bid=" .. fid
         .. "&fid=" .. fid .. "&tid=" .. tid
-        .. "&page=" .. tostring(p) .. "&perPage=100"
+        .. "&page=" .. tostring(p) .. "&perPage=" .. tostring(seq)
         .. "&uid=0&nextDate=0&authorUid=0&sortBy=0&showType=0&SOURCE=browser")
     end
   end
@@ -894,15 +897,18 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
           end
         end
       end
-      -- JSON backup of the same floors (token-free SOURCE=browser
-      -- variant); grabbed for every thread, all pages: once the site
-      -- is offline there is no retry, so each thread is archived in
-      -- both representations.
-      queue_threadview_api(thread["fid"] or "", tid, page, target)
+      -- TWO PARALLEL API chains seeded at their page 1 (R3); each
+      -- response queues its own next page (chained), stopping at
+      -- max_page / LOCAL_PAGES / site_cap. Once the site is offline
+      -- there is no retry, so each thread is archived in both
+      -- representations.
+      queue_threadview_api(thread["fid"] or "", tid, 1000, 1, 1)
+      queue_threadview_api(thread["fid"] or "", tid, 15, 1, 1)
     else
       -- maxPage unknown: still take a JSON backup of page 1 so the
       -- thread is never archived in a single representation only.
-      queue_threadview_api(thread["fid"] or "", tid, 1, 1)
+      queue_threadview_api(thread["fid"] or "", tid, 1000, 1, 1)
+      queue_threadview_api(thread["fid"] or "", tid, 15, 1, 1)
     end
     -- industry hot/recommended threads (deep-inventory tids the list
     -- pages never show) + tid discovery
@@ -934,6 +940,7 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
   -- parsing them out of the response URL is fragile (a leading-space
   -- pattern once matched nothing and silently disabled this oracle).
   if string.find(url, "getThreadView", 1, true) then
+    local seq = tonumber(string.match(url, "[?&]perPage=(%d+)")) or 1000
     local body = html or ""
     local maxpage = string.match(body, '"max_page"%s*:%s*"(%d+)"')
     if not maxpage then
@@ -979,13 +986,8 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
     end
     if maxpage then
       local target = tonumber(maxpage)
-      -- HTML/API back-pages follow the run's URL shape; local trials cap
+      -- HTML back-pages follow the run's URL shape; local trials cap
       -- pages at CQMMGO_LOCAL_PAGES (production up to MAX_THREAD_PAGES).
-      -- NOTE (incremental audit): over-limit policy DIFFERS between the
-      -- two branches — the post branch caps (grabs pages 1..MAX) while
-      -- this branch skips entirely (queues nothing) — harmless in
-      -- practice (post branch runs first from page-1 HTML) but recorded
-      -- here as a known asymmetry.
       if fid_ and tid_ and target > 1 and target <= MAX_THREAD_PAGES
         and (not local_test or target <= LOCAL_PAGES) then
         local base = SITE .. (WAP_MODE and "/wap/forum-" or "/forum-")
@@ -997,7 +999,17 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
             check(base .. p .. "-1-1.html")
           end
         end
-        queue_threadview_api(fid_, tid_, 2, target)
+      end
+    end
+    -- CHAIN: this API response queues the next page of the SAME sequence
+    -- (per-1000 data chain / per-15 replay chain), within the oracle
+    -- range, LOCAL_PAGES (local trials) and the site's 100-page gate.
+    if fid_ and tid_ and page_ then
+      local nextp = tonumber(page_) + 1
+      local mp = tonumber(thread_ and thread_["maxpage"] or "") or nextp
+      local hard = local_test and LOCAL_PAGES or 100
+      if nextp <= mp and nextp <= hard then
+        queue_threadview_api(fid_, tid_, seq, nextp, nextp)
       end
     end
   end
