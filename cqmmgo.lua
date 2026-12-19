@@ -99,12 +99,17 @@ end
 -- keep is_asset_host and is_media_url prefixes in sync when extending
 -- (user decision 2026-12-18: att*/img*/avatar*/i*/general/js all
 -- whitelisted now rather than waiting for each to appear in samples).
--- Pagination cap per thread (user decision 2026-12-18: 100000 — effectively
--- unbounded for real threads while still capping a corrupted oracle value;
--- max_page comes from the site's own JSON so a bogus value is unlikely, but
--- a hard cap keeps the worst case bounded at ~200k requests per thread).
+-- Pagination cap per thread (2026-12-19, user decision): **100** — the
+-- site enforces a hard rule "threadViewAfter100Page": pages >100 of a
+-- thread are captcha-gated (window.verification.loadCaptcha("sbs",
+-- "threadViewAfter100Page", ...) with the challenge lib dun.js returning
+-- 403 GLOBALLY, so the captcha cannot load for anyone, browsers included)
+-- and the API equally returns an 82-byte empty JSON for page >100
+-- (measured: max_page 276 thread, API pages 101/173 both empty). Pages
+-- 101..max_page are therefore unreachable for the entire internet — we
+-- archive the reachable 100 and feed the rest to the urls project.
 -- Local trials use CQMMGO_LOCAL_PAGES instead.
-local MAX_THREAD_PAGES = 100000
+local MAX_THREAD_PAGES = 100
 local MAX_403_RETRIES = 3
 -- media items: full-path whitelist on the att[123] CDN domains only
 -- (user decision 2026-12-18; att1 is currently NXDOMAIN but the pattern
@@ -403,6 +408,16 @@ finish_item = function()
       abort_item()
       return nil
     end
+    -- SITE CAP (threadViewAfter100Page, measured 2026-12-19): pages >100
+    -- are captcha-gated for the entire internet (dun.js 403s globally; the
+    -- API returns empty JSON) — accepting the thread at 100 archived pages
+    -- is the maximum ANY crawler can reach, not a grab failure.
+    if thread["site_cap"] then
+      io.stdout:write("\nThread " .. tid .. " accepted at site cap (pages 1.."
+        .. MAX_THREAD_PAGES .. " archived; pages >100 are captcha-gated site-wide).\n")
+      io.stdout:flush()
+      return nil
+    end
     -- the floors live in the getThreadView API pages: require the
     -- max_page oracle AND all API pages up to it (capped) before the
     -- item may finish (design §六: 分页抓满 maxPage). Exception: the
@@ -660,10 +675,24 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
     -- absence return error 1000005). Same floors as JSON; grabbed for
     -- every thread, all pages: once the site is offline there is no
     -- retry, so each thread is archived in both representations.
+    -- VOLUME (measured 2026-12-19, tid 175901327818956970): perPage=100
+    -- is ACCEPTED by the server (per_page echoes 100; max_page is
+    -- rescaled by total floors — a 2760-floor thread reports max_page 28:
+    -- pages 1..27 × 100 floors + last page 45, floor field is explicit
+    -- (2701..2745); count 2760 vs last floor 2745 = 15 deleted floors)
+    -- → 100 API pages × 100 floors = 10,000 floors reachable per thread,
+    -- 6.7x what the stock wap frontend loads (it scrolls perPage=15 and
+    -- stops at page 100 ≈ 1500 floors). Response is ~3.6 KB/floor
+    -- (fields: tid/pid/category/subject/author/created_at/updated_at/
+    -- avatar (avatar2 URLs — discovered automatically)/message + a
+    -- numeric per-floor "open_captcha" flag, all-0 in sample, semantics
+    -- unconfirmed); last-page updated_at verified fresh (2026-12-12).
+    -- API path is NOT dun-gated (28 rapid pages: zero captcha strings;
+    -- only TCP-level drops under burst, retried).
     for p = from_page, to_page do
       check(SITE .. "/api/app/getThreadView?bid=" .. fid
         .. "&fid=" .. fid .. "&tid=" .. tid
-        .. "&page=" .. tostring(p) .. "&perPage=10"
+        .. "&page=" .. tostring(p) .. "&perPage=100"
         .. "&uid=0&nextDate=0&authorUid=0&sortBy=0&showType=0&SOURCE=browser")
     end
   end
@@ -806,6 +835,28 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
     if maxpage then
       thread["maxpage"] = maxpage
     end
+    -- SITE CAP (2026-12-19, user decision): pages >100 are captcha-gated
+    -- site-wide ("threadViewAfter100Page" + dun.js 403 for everyone; API
+    -- pages >100 return an 82-byte empty JSON). When the oracle says the
+    -- thread has more pages than we may fetch, mark the thread capped and
+    -- feed the unreachable pages to the urls project (re-dispatch
+    -- channel for a future re-crawl); finish_item accepts the thread at
+    -- the cap. Logged in English for the warrior log.
+    local mp_num = tonumber(maxpage) or 0
+    if mp_num > MAX_THREAD_PAGES then
+      thread["site_cap"] = true
+      local cap_fid = thread["fid"] or item_fid or ""
+      local feed_top = math.min(mp_num, MAX_THREAD_PAGES + 5000)
+      for p = MAX_THREAD_PAGES + 1, feed_top do
+        discover_item(discovered_outlinks, SITE .. "/forum-" .. cap_fid
+          .. "-thread-" .. tid .. "-" .. p .. "-1.html")
+      end
+      io.stdout:write("\nSite cap: thread has " .. mp_num .. " pages but pages >"
+        .. MAX_THREAD_PAGES .. " are captcha-gated site-wide (threadViewAfter100Page); "
+        .. "archiving 1.." .. MAX_THREAD_PAGES .. " and feeding pages "
+        .. (MAX_THREAD_PAGES + 1) .. ".." .. feed_top .. " to the urls project.\n")
+      io.stdout:flush()
+    end
     -- current page number from the URL (post_pc arrives via a
     -- safeRedirect wrapper; unwrap it first)
     local current_url = url
@@ -822,7 +873,15 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
     -- "-{p}-1.html" (mixing them would make find_item retype the item).
     -- Local test caps pagination at page 1 (design §六 trial truncation).
     if maxpage then
-      local cap = local_test and LOCAL_PAGES or MAX_THREAD_PAGES
+          -- cap: production = MAX_THREAD_PAGES (site rule); local trials use
+    -- LOCAL_PAGES, clamped to the same 100 (pages >100 are blank for
+    -- everyone, locally too — threadViewAfter100Page is not env-dependent)
+    local cap
+    if local_test then
+      cap = math.min(LOCAL_PAGES, MAX_THREAD_PAGES)
+    else
+      cap = MAX_THREAD_PAGES
+    end
       local target = math.min(tonumber(maxpage) or 0, cap)
       if target > page then
         local base = SITE .. (WAP_MODE and "/wap/forum-" or "/forum-")
@@ -894,6 +953,12 @@ wget.callbacks.get_urls = function(file, url, is_css, iri)
       end
       if page_ then
         thread_["api_seen"][page_] = true
+      end
+      -- empty JSON for a page >1 (82 bytes, no max_page/floors): the
+      -- site's 100-page captcha rule (measured 2026-12-19). Mark capped —
+      -- finish_item accepts the thread at the cap.
+      if page_ and tonumber(page_) > 1 and not maxpage and thread_ then
+        thread_["site_cap"] = true
       end
       if page_ == "1" then
         -- API page 1 arrived: an absent max_page here means the thread is
