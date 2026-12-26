@@ -741,7 +741,16 @@ _here = os.path.dirname(os.path.abspath(__file__))
 specDependencies = qwarc.utils.SpecDependencies(
     packages=(),
     files=(os.path.join(_here, 'cqmmgo_lib.py'), os.path.join(_here, 'urls_db.py')),
+    # pacing knobs are recorded too, so each run's meta WARC alone describes
+    # exactly how that round was crawled (dual-queue runs naturally differ:
+    # the HTML process logs its WAIT=2, the media process its 1s pacing).
+    # urls_file is deliberately relativised (basename when absolute) so the
+    # meta WARC never exposes the host's directory layout.
     extra=json.dumps({'project': TRACKER_ID, 'discover': DISCOVER,
                       'discover_mode': DISCOVER_MODE, 'fids': FIDS,
-                      'urls_file': URLS_FILE}, ensure_ascii=False),
+                      'urls_file': (os.path.basename(URLS_FILE)
+                                    if os.path.isabs(URLS_FILE) else URLS_FILE),
+                      'wait': WAIT, 'media_wait': MEDIA_WAIT,
+                      'media_inline': MEDIA_INLINE, 'img2_skip': IMG2_SKIP},
+                     ensure_ascii=False),
 )
