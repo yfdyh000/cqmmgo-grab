@@ -1,11 +1,25 @@
 #!/bin/bash
-# cqmmgo grab loop (HK01 / any Linux host with qwarc 0.2 + venv):
-#   seed round (CQMMGO_FIDS) -> qwarc drains run.db -> import_items (ledger
-#   priority: asset -> html -> media) -> qwarc -> ... until STOP / no new items.
-# Also starts the watcher (validate -> ia upload -> verify -> delete local).
+# cqmmgo grab loop, DUAL-QUEUE edition (Linux host with qwarc 0.2 + venv):
+# TWO parallel qwarc processes with separate run.db / pacing / warc
+# prefixes, so the media queue (tens of thousands of image URLs) never
+# blocks post downloads (text is the high-value content):
+#   HTML  queue: run-post.db -- types post/post_pc/forum/forum_pc, follow
+#                  mode, seeded from CQMMGO_FIDS, warc prefix cqm-<TS>
+#   MEDIA queue: run.db      -- types media/asset, imported from the shared
+#                  ledger only, warc prefix cqm-media-<TS>
+#   (run.db KEEPS its name and stays the media queue after the one-shot
+#   migrate_dual_queue.py moves the post-family rows out; the ledger
+#   urls.db remains the dedup/queue authority for both.)
+# Both loops exit on STOP; one watcher (validate + optional ia upload)
+# covers the whole warcs dir.  Idle protection: each loop imports FIRST and
+# only starts a qwarc run when the queue is non-empty — an empty-queue
+# qwarc run would still write a warcinfo-only WARC file.
 #
 # Usage:  BASE=/srv/cqmmgo PORT=/opt/cqmmgo-port bash deploy/loop.sh &
-#   (env overrides: FIDS, ITEM, WAIT, MEDIA_WAIT, QWARC, PY)
+#   (env overrides: FIDS, ITEM, WAIT, CONCURRENCY, MEDIA_QUEUE_WAIT
+#    (media-loop pacing, default 1 — the two loops' request rates ADD UP
+#    against the site's IP-level rate limiting; raise this first if 403/
+#    RST appear), CQMMGO_UPLOAD)
 set -u
 BASE=${BASE:-/srv/cqmmgo}
 PORT=${PORT:-/opt/cqmmgo-port}
@@ -14,10 +28,11 @@ QWARC=${QWARC:-/opt/cqmmgo-venv/bin/qwarc}
 FIDS=${FIDS:-233,5,222,204,11,462534,148,174,221,314}
 ITEM=${ITEM:-cqmmgo-warcs-2026}
 WAIT=${WAIT:-2}
-MEDIA_WAIT=${MEDIA_WAIT:-5}
 CONCURRENCY=${CONCURRENCY:-1}
+MEDIA_QUEUE_WAIT=${MEDIA_QUEUE_WAIT:-1}
 LEDGER="$BASE/urls.db"
-RUNDB="$BASE/run.db"
+RUN_HTML="$BASE/run-post.db"
+RUN_MEDIA="$BASE/run.db"
 
 mkdir -p "$BASE/warcs" "$BASE/logs"
 
@@ -27,44 +42,86 @@ if [ -f "$BASE/logs/watcher.pid" ]; then
 fi
 rm -f "$BASE/logs/watcher.pid" "$BASE/STOP"
 
-# watcher: local validate + manifest (CQMMGO_UPLOAD default 0 since
-# 2026-12-25: IA item cqmmgo-warcs-2026 was taken down — stay local-only
-# until a new target is decided; meta WARCs are never uploaded/deleted
-# automatically either, they get solid-packed separately later).
+# watcher: validate -> (optional) ia upload -> verify -> delete local
 nohup env CQMMGO_UPLOAD="${CQMMGO_UPLOAD:-0}" \
   "$PY" "$PORT/watcher_upload.py" --out-dir "$BASE/warcs" --item "$ITEM" \
     --interval 60 --delete-after-upload \
   > "$BASE/logs/watcher.out" 2>&1 &
 echo $! > "$BASE/logs/watcher.pid"
 
-round=0
-while [ ! -f "$BASE/STOP" ]; do
-  round=$((round+1))
-  TS=$(date +%Y%m%dT%H%M%S)
-  PREFIX="$BASE/warcs/cqm-$TS"
-  LOG="$BASE/logs/run-$TS.log"
-  echo "=== round $round TS=$TS $(date -u +%FT%TZ)" >> "$BASE/logs/loop.log"
-  # qwarc checks for a STOP file in its CWD, so run it in $BASE (not $PORT)
-  # and give STOP as an absolute-safe relative name.
-  cd "$BASE"
-  PYTHONPATH="$PORT" env \
-    PYTHONPATH="$PORT" \
-    CQMMGO_FIDS="$FIDS" \
-    CQMMGO_DISCOVER=1 CQMMGO_DISCOVER_MODE=follow \
-    CQMMGO_LEDGER="$LEDGER" \
-    CQMMGO_WAIT="$WAIT" CQMMGO_MEDIA_WAIT="$MEDIA_WAIT" \
-    "$QWARC" --log "$LOG" --database "$RUNDB" --warc "$PREFIX" \
-      --warcsplit 1073741824 --concurrency "$CONCURRENCY" "$PORT/cqmmgo_spec.py" \
-      > "$BASE/logs/qwarc-$TS.out" 2>&1
-  rc=$?
-  echo "round $round qwarc rc=$rc $(date -u +%FT%TZ)" >> "$BASE/logs/loop.log"
-  # import newly discovered ledger items (priority order inside export_items)
-  "$PY" "$PORT/import_items.py" --urls-db "$LEDGER" --items-db "$RUNDB" \
-      --status new >> "$BASE/logs/import.log" 2>&1 || true
-  n=$("$PY" -c "import sqlite3; c=sqlite3.connect('$RUNDB'); print(c.execute('select count(*) from items where status=0').fetchone()[0])" 2>/dev/null || echo 0)
-  echo "round $round todo=$n" >> "$BASE/logs/loop.log"
-  if [ "$n" = "0" ]; then
-    sleep 30
-  fi
-done
-echo "STOP seen, loop exiting $(date -u +%FT%TZ)" >> "$BASE/logs/loop.log"
+log() { echo "$1 $(date -u +%FT%TZ)" >> "$BASE/logs/loop.log"; }
+
+# queue depth of a run.db (0 if missing); cheap, called between rounds
+todo() {
+  "$PY" -c "import sqlite3,sys; \
+print(sqlite3.connect(sys.argv[1]).execute('select count(*) from items where status=0').fetchone()[0] if __import__('os').path.exists(sys.argv[1]) else 0)" \
+    "$1" 2>/dev/null || echo 0
+}
+
+# import_one <kind> <items-db>
+import_one() {
+  "$PY" "$PORT/import_items.py" --urls-db "$LEDGER" --items-db "$2" \
+      --status queued --kind "$1" >> "$BASE/logs/import.log" 2>&1 || true
+}
+
+html_loop() {
+  local round=0 TS n
+  while [ ! -f "$BASE/STOP" ]; do
+    round=$((round+1))
+    TS=$(date +%Y%m%dT%H%M%S)
+    for k in post post_pc forum forum_pc; do import_one "$k" "$RUN_HTML"; done
+    n=$(todo "$RUN_HTML")
+    if [ "$n" = "0" ]; then
+      log "html round $round idle"
+      sleep 30
+      continue
+    fi
+    log "=== html round $round TS=$TS todo=$n"
+    # qwarc checks for a STOP file in its CWD, so run it in $BASE
+    cd "$BASE"
+    PYTHONPATH="$PORT" env \
+      PYTHONPATH="$PORT" \
+      CQMMGO_FIDS="$FIDS" \
+      CQMMGO_DISCOVER=1 CQMMGO_DISCOVER_MODE=follow CQMMGO_MEDIA_INLINE=0 \
+      CQMMGO_LEDGER="$LEDGER" \
+      CQMMGO_WAIT="$WAIT" CQMMGO_MEDIA_WAIT="$WAIT" \
+      "$QWARC" --log "$BASE/logs/run-post-$TS.log" \
+        --database "$RUN_HTML" --warc "$BASE/warcs/cqm-$TS" \
+        --warcsplit 1073741824 --concurrency "$CONCURRENCY" "$PORT/cqmmgo_spec.py" \
+      > "$BASE/logs/qwarc-post-$TS.out" 2>&1
+    log "html round $round qwarc rc=$? $(date -u +%FT%TZ)"
+  done
+}
+
+media_loop() {
+  local round=0 TS n
+  while [ ! -f "$BASE/STOP" ]; do
+    round=$((round+1))
+    TS=$(date +%Y%m%dT%H%M%S)
+    for k in media asset; do import_one "$k" "$RUN_MEDIA"; done
+    n=$(todo "$RUN_MEDIA")
+    if [ "$n" = "0" ]; then
+      log "media round $round idle"
+      sleep 30
+      continue
+    fi
+    log "=== media round $round TS=$TS todo=$n"
+    cd "$BASE"
+    PYTHONPATH="$PORT" env \
+      PYTHONPATH="$PORT" \
+      CQMMGO_DISCOVER=1 CQMMGO_DISCOVER_MODE=ledger CQMMGO_MEDIA_INLINE=1 \
+      CQMMGO_LEDGER="$LEDGER" \
+      CQMMGO_WAIT="$MEDIA_QUEUE_WAIT" CQMMGO_MEDIA_WAIT="$MEDIA_QUEUE_WAIT" \
+      "$QWARC" --log "$BASE/logs/run-media-$TS.log" \
+        --database "$RUN_MEDIA" --warc "$BASE/warcs/cqm-media-$TS" \
+        --warcsplit 1073741824 --concurrency "$CONCURRENCY" "$PORT/cqmmgo_spec.py" \
+      > "$BASE/logs/qwarc-media-$TS.out" 2>&1
+    log "media round $round qwarc rc=$? $(date -u +%FT%TZ)"
+  done
+}
+
+html_loop & HPID=$!
+media_loop & MPID=$!
+log "dual-queue loop started html=$HPID media=$MPID"
+wait "$HPID" "$MPID"
+log "STOP seen, dual-queue loop exiting"

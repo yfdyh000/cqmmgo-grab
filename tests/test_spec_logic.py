@@ -481,6 +481,39 @@ def test_get_typeerror_degrades_instead_of_item_error():
     assert any('typeerror' in x.lower() for x in item._bad_reasons), item._bad_reasons
 
 
+def test_media_inline_switch():
+    """Dual-queue mode (2026-12-26): with CQMMGO_MEDIA_INLINE=0 the HTML
+    qwarc run records a media discovery in the ledger but does NOT add it
+    as a subitem, so the post queue is never blocked by media items.
+    With the default (inline=1) the subitem is added as before."""
+    orig_ledger, orig_path = S._ledger, S.LEDGER_PATH
+    orig_inline, orig_mode = S.MEDIA_INLINE, S.DISCOVER_MODE
+    with tempfile.TemporaryDirectory() as d:
+        S.LEDGER_PATH = os.path.join(d, 'urls.db')
+        S._ledger = None
+        try:
+            S.DISCOVER_MODE = 'follow'
+            url = 'https://att3.citysbs.com/chongqing/2026/01/x.jpg'
+            item = S.Post('5:9')
+            subs = []
+            item.add_subitem = lambda t, v: subs.append((t, v))
+
+            S.MEDIA_INLINE = True
+            item._discover_media(url, 'post:5:9', source='post')
+            assert subs == [(S.Media, url)], subs
+            assert S.ledger().count(url=url, status='queued') == 1
+
+            S.MEDIA_INLINE = False
+            url2 = 'https://att3.citysbs.com/chongqing/2026/01/y.jpg'
+            item._discover_media(url2, 'post:5:9', source='post')
+            assert subs == [(S.Media, url)], subs          # no new subitem
+            assert S.ledger().count(url=url2, status='queued') == 1
+            assert S.L.url_kind(url2) == 'media'
+        finally:
+            S._ledger, S.LEDGER_PATH = orig_ledger, orig_path
+            S.MEDIA_INLINE, S.DISCOVER_MODE = orig_inline, orig_mode
+
+
 if __name__ == '__main__':
     tests = [(k, v) for k, v in sorted(globals().items())
              if k.startswith('test_') and callable(v)]

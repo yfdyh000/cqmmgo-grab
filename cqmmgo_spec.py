@@ -57,6 +57,15 @@ MEDIA_RETRY = float(os.environ.get('CQMMGO_MEDIA_RETRY', '30'))
 # NOT a failure) and the ledger keeps status 'skipped' so the URLs can be
 # re-queued later (import_items --status skipped) when img2 is reachable.
 IMG2_SKIP = os.environ.get('CQMMGO_IMG2_SKIP', '1') == '1'
+# Dual-queue mode (2026-12-26): the HTML-focused qwarc run sets
+# CQMMGO_MEDIA_INLINE=0, so media discoveries are ONLY recorded in the
+# ledger (status 'queued') and a SEPARATE media-only qwarc process consumes
+# them from its own run.db — the post queue must never sit behind tens of
+# thousands of queued media items (text is the high-value content; the site
+# closes 2026-12-31).  Default 1 = single-queue legacy behaviour (media
+# follows its post inline).  The media process itself keeps inline=1
+# (harmless: media items discover nothing).
+MEDIA_INLINE = os.environ.get('CQMMGO_MEDIA_INLINE', '1') == '1'
 LEDGER_PATH = os.environ.get('CQMMGO_LEDGER', './urls.db')
 FIDS = [x.strip() for x in os.environ.get('CQMMGO_FIDS', '').split(',') if x.strip()]
 URLS_FILE = os.environ.get('CQMMGO_URLS_FILE', '')
@@ -368,7 +377,7 @@ class CqItem(qwarc.Item):
         # including img2's CSS tree, -> media)
         kind = 'asset' if L.url_kind(url) == 'asset' else 'media'
         self._record(url, kind, source, found_in)
-        if _follow_now() and kind == 'media':
+        if _follow_now() and kind == 'media' and MEDIA_INLINE:
             self.add_subitem(Media, url)
 
     def _feed_asset(self, absu, found_in):
