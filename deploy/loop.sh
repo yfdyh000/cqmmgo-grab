@@ -64,12 +64,21 @@ import_one() {
       --status queued --kind "$1" >> "$BASE/logs/import.log" 2>&1 || true
 }
 
+# import_one_deferred <kind> <items-db> — import as status=999 ("parked"):
+# recorded in the ledger as usual but OUT of the execution queue; promote
+# later with: UPDATE items SET status=0 WHERE status=999
+import_one_deferred() {
+  "$PY" "$PORT/import_items.py" --urls-db "$LEDGER" --items-db "$2" \
+      --status queued --kind "$1" --deferred >> "$BASE/logs/import.log" 2>&1 || true
+}
+
 html_loop() {
-  local round=0 TS n
+  local round=0 TS n fails=0 backoff
   while [ ! -f "$BASE/STOP" ]; do
     round=$((round+1))
     TS=$(date +%Y%m%dT%H%M%S)
-    for k in post post_pc forum forum_pc; do import_one "$k" "$RUN_HTML"; done
+    for k in post forum; do import_one "$k" "$RUN_HTML"; done
+    for k in post_pc forum_pc; do import_one_deferred "$k" "$RUN_HTML"; done
     n=$(todo "$RUN_HTML")
     if [ "$n" = "0" ]; then
       log "html round $round idle"
@@ -78,9 +87,8 @@ html_loop() {
     fi
     log "=== html round $round TS=$TS todo=$n"
     # qwarc checks for a STOP file in its CWD, so run it in $BASE
-    cd "$BASE"
-    PYTHONPATH="$PORT" env \
-      PYTHONPATH="$PORT" \
+    cd "$BASE" || { log "html: cd $BASE failed"; sleep 30; continue; }
+    PYTHONPATH="$PORT" \
       CQMMGO_FIDS="$FIDS" \
       CQMMGO_DISCOVER=1 CQMMGO_DISCOVER_MODE=follow CQMMGO_MEDIA_INLINE=0 \
       CQMMGO_LEDGER="$LEDGER" \
@@ -89,12 +97,22 @@ html_loop() {
         --database "$RUN_HTML" --warc "$BASE/warcs/cqm-$TS" \
         --warcsplit 1073741824 --concurrency "$CONCURRENCY" "$PORT/cqmmgo_spec.py" \
       > "$BASE/logs/qwarc-post-$TS.out" 2>&1
-    log "html round $round qwarc rc=$? $(date -u +%FT%TZ)"
+    rc=$?
+    log "html round $round qwarc rc=$rc $(date -u +%FT%TZ)"
+    # back off on repeated failures (a persistent error like a broken spec
+    # would otherwise busy-loop at ~1 round/second, flooding logs/disk)
+    if [ "$rc" != "0" ]; then
+      fails=$((fails+1)); backoff=$(( fails>5 ? 300 : 30*fails ))
+      log "html qwarc failed x$fails, backing off ${backoff}s"
+      sleep "$backoff"
+    else
+      fails=0
+    fi
   done
 }
 
 media_loop() {
-  local round=0 TS n
+  local round=0 TS n fails=0 backoff
   while [ ! -f "$BASE/STOP" ]; do
     round=$((round+1))
     TS=$(date +%Y%m%dT%H%M%S)
@@ -106,17 +124,24 @@ media_loop() {
       continue
     fi
     log "=== media round $round TS=$TS todo=$n"
-    cd "$BASE"
-    PYTHONPATH="$PORT" env \
-      PYTHONPATH="$PORT" \
-      CQMMGO_DISCOVER=1 CQMMGO_DISCOVER_MODE=ledger CQMMGO_MEDIA_INLINE=1 \
+    cd "$BASE" || { log "media: cd $BASE failed"; sleep 30; continue; }
+    CQMMGO_DISCOVER=1 CQMMGO_DISCOVER_MODE=ledger CQMMGO_MEDIA_INLINE=1 \
       CQMMGO_LEDGER="$LEDGER" \
       CQMMGO_WAIT="$MEDIA_QUEUE_WAIT" CQMMGO_MEDIA_WAIT="$MEDIA_QUEUE_WAIT" \
+      PYTHONPATH="$PORT" \
       "$QWARC" --log "$BASE/logs/run-media-$TS.log" \
         --database "$RUN_MEDIA" --warc "$BASE/warcs/cqm-media-$TS" \
         --warcsplit 1073741824 --concurrency "$CONCURRENCY" "$PORT/cqmmgo_spec.py" \
       > "$BASE/logs/qwarc-media-$TS.out" 2>&1
-    log "media round $round qwarc rc=$? $(date -u +%FT%TZ)"
+    rc=$?
+    log "media round $round qwarc rc=$rc $(date -u +%FT%TZ)"
+    if [ "$rc" != "0" ]; then
+      fails=$((fails+1)); backoff=$(( fails>5 ? 300 : 30*fails ))
+      log "media qwarc failed x$fails, backing off ${backoff}s"
+      sleep "$backoff"
+    else
+      fails=0
+    fi
   done
 }
 

@@ -14,9 +14,11 @@ Behaviour:
   * small files (<10MB, e.g. -meta.warc.gz) are not LFS on HF and expose no
     sha256 — those fall back to name+size matching;
   * deletion policy (--delete, DEFAULT 'none' — nothing is deleted unless
-    asked): 'large' deletes files >= --delete-larger-than (default 100MB,
-    big WARCs) after a VERIFIED upload; 'all' deletes everything uploaded;
-    a richer policy (age-based, per-file lists) can replace this later;
+    explicitly asked): 'large' deletes local files >= --delete-larger-than
+    (default 100MB, big WARCs) whose remote copy is VERIFIED identical
+    (covers both freshly-uploaded and SKIP=already-on-HF files); 'all'
+    deletes everything verified; a richer policy (age-based, per-file lists)
+    can replace this later;
   * a missing repo is NOT auto-created — the script exits with a clear
     error; the repo (private) is created beforehand by the operator/AI;
   * --readme <file> uploads a README.md (English + Chinese) to the repo root.
@@ -76,9 +78,11 @@ def _sha256_file(path):
     return h.hexdigest()
 
 
-def local_candidates(warcs_dir, manifest, now=None):
+def local_candidates(warcs_dir, manifest, now=None, max_size=0):
     """[(local_path, name, sha256, size)] for valid files that still exist
     and are not being written (mtime older than WRITING_GRACE_SECONDS).
+
+    max_size filters BEFORE hashing so excluded big files cost no disk read.
 
     The sha256 is ALWAYS recomputed from the file itself: a stale/edited
     manifest hash would cause a false 'skip' (missing upload), and the cost
@@ -90,10 +94,13 @@ def local_candidates(warcs_dir, manifest, now=None):
         path = os.path.join(warcs_dir, name)
         if not os.path.exists(path):
             continue
+        size = os.path.getsize(path)
+        if max_size and size > max_size:
+            continue
         if now - os.path.getmtime(path) < WRITING_GRACE_SECONDS:
             print('skip (still being written?): %s' % name, file=sys.stderr)
             continue
-        out.append((path, name, _sha256_file(path), os.path.getsize(path)))
+        out.append((path, name, _sha256_file(path), size))
     return out
 
 
@@ -107,14 +114,46 @@ def cloud_index(api, repo):
     return index
 
 
-def decide(name, sha, size, cloud):
-    """'skip' | 'upload' given the cloud index (cloud = {} when repo empty)."""
+def small_file_matches(api, repo, path, local_sha):
+    """True if the remote non-LFS file's CONTENT hash equals local_sha.
+
+    Non-LFS files expose no sha256 in the tree listing, so download the
+    content (they are tiny by definition) and hash it — size equality alone
+    would miss a same-size content change.  The request carries the account
+    token (get_token) because PRIVATE repos reject anonymous resolve calls
+    with 401 — without it every small file would look like a mismatch and be
+    re-uploaded every run."""
+    import urllib.request
+    from huggingface_hub.utils import get_token
+    url = 'https://huggingface.co/datasets/%s/resolve/main/%s' % (repo, path)
+    req = urllib.request.Request(url)
+    token = get_token()
+    if token:
+        req.add_header('Authorization', 'Bearer %s' % token)  # never printed
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = resp.read()
+    except Exception as e:
+        print('  small_file_matches: fetch %s failed: %s' % (path, e),
+              file=sys.stderr)
+        return False
+    return hashlib.sha256(data).hexdigest() == local_sha
+
+
+def decide(name, sha, size, cloud, api=None, repo=None):
+    """'skip' | 'upload' given the cloud index (cloud = {} when repo empty).
+
+    Non-LFS entries (small files, sha256=None) are decided by DOWNLOADING the
+    remote content and hashing it (size equality alone would miss a same-size
+    content change)."""
     cur = cloud.get(name)
     if cur is None:
         return 'upload'
     if cur.get('sha256') and sha:          # LFS file: content-addressed check
         return 'skip' if cur['sha256'] == sha else 'upload'
-    if cur.get('size') == size:            # small non-LFS file: name+size only
+    if api is not None and repo:
+        return 'skip' if small_file_matches(api, repo, name, sha) else 'upload'
+    if cur.get('size') == size:            # no api: fall back to size only
         return 'skip'
     return 'upload'
 
@@ -159,9 +198,7 @@ def main(argv=None):
 
     api = HfApi()  # token from HF_TOKEN env or cached login
     manifest = load_manifest(a.warcs_dir)
-    cands = local_candidates(a.warcs_dir, manifest)
-    if a.max_size:
-        cands = [c for c in cands if c[3] <= a.max_size]
+    cands = local_candidates(a.warcs_dir, manifest, max_size=a.max_size)
     if not cands:
         print('nothing to do (no valid local files)')
         return 0
@@ -180,10 +217,15 @@ def main(argv=None):
 
     n_up = n_skip = n_del = 0
     for path, name, sha, size in cands:
-        action = decide(name, sha, size, cloud)
+        action = decide(name, sha, size, cloud, api=api, repo=a.repo)
         if action == 'skip':
             n_skip += 1
             print('SKIP  %-46s sha256=%s (already on HF)' % (name, sha[:12]))
+            # the remote copy is content-verified, so local deletion is lossless
+            if should_delete(size, a.delete, a.delete_larger_than):
+                os.remove(path)
+                n_del += 1
+                print('  deleted local %s (verified on HF)' % name)
             continue
         n_up += 1
         if a.dry_run:
@@ -195,7 +237,7 @@ def main(argv=None):
                         commit_message='add %s' % name)
         # verify the remote hash now matches (content-addressed)
         cloud = cloud_index(api, a.repo)
-        if decide(name, sha, size, cloud) != 'skip':
+        if decide(name, sha, size, cloud, api=api, repo=a.repo) != 'skip':
             print('  VERIFY FAILED for %s (kept local, retried next run)'
                   % name, file=sys.stderr)
             continue
@@ -212,14 +254,14 @@ def main(argv=None):
         cur = cloud.get('README.md')
         if a.dry_run:
             print('README.md would be uploaded if changed')
-        elif cur and cur.get('size') == os.path.getsize(a.readme) and \
-                (cur.get('sha256') or rsha) == rsha:
-            print('README.md already present')
+        elif cur is not None and \
+                small_file_matches(api, a.repo, 'README.md', rsha):
+            print('README.md already present (content identical)')
         else:
             api.upload_file(path_or_fileobj=a.readme,
                             path_in_repo='README.md', repo_id=a.repo,
-                            repo_type='dataset', commit_message='add README')
-            print('README.md uploaded')
+                            repo_type='dataset', commit_message='update README')
+            print('README.md uploaded/updated')
     print('done: %d uploaded, %d skipped, %d deleted%s' % (
         n_up, n_skip, n_del, ' (dry-run)' if a.dry_run else ''))
     return 0

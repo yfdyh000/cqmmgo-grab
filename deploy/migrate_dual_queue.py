@@ -36,11 +36,11 @@ SIBLINGS = ('', '-journal', '-wal', '-shm')
 
 
 def backup_file(src, backup_dir, dry_run):
-    os.makedirs(backup_dir, exist_ok=True)
     dst = os.path.join(backup_dir, os.path.basename(src))
     if dry_run:
         print('backup (dry-run): %s -> %s' % (src, dst))
         return
+    os.makedirs(backup_dir, exist_ok=True)
     shutil.copy2(src, dst)
     print('backup: %s -> %s (%d bytes)' % (src, dst, os.path.getsize(dst)))
 
@@ -57,9 +57,22 @@ def migrate(base, dry_run=False):
             print('FATAL: %s missing' % f, file=sys.stderr)
             return 2
     if os.path.exists(post_db):
-        print('FATAL: %s already exists — migrated before? aborting' % post_db,
-              file=sys.stderr)
-        return 2
+        # tolerate a leftover EMPTY post_db from a previously failed attempt
+        # (its CREATE TABLE happens outside the transaction); a non-empty one
+        # means a real migration happened -> abort.
+        try:
+            c = sqlite3.connect(post_db)
+            n = c.execute('SELECT count(*) FROM items').fetchone()[0]
+            c.close()
+        except Exception:
+            n = -1
+        if n > 0:
+            print('FATAL: %s exists with %d rows — migrated before? aborting'
+                  % (post_db, n), file=sys.stderr)
+            return 2
+        print('removing leftover empty %s from a failed attempt' % post_db)
+        if not dry_run:
+            os.remove(post_db)
 
     for suffix in SIBLINGS:
         for db in (run_db, ledger):
@@ -93,6 +106,12 @@ def migrate(base, dry_run=False):
                     'SELECT type, value, status FROM items WHERE type = ?', (t,)).rowcount
                 deleted = con.execute(
                     'DELETE FROM items WHERE type = ?', (t,)).rowcount
+                # row conservation per type: a missing (type,value) unique
+                # index would make IGNORE silently drop rows — abort instead
+                if moved != deleted:
+                    raise RuntimeError(
+                        'conservation violated for %s: inserted=%d deleted=%d '
+                        '(unique index missing on run.db?)' % (t, moved, deleted))
                 print('moved %-8s inserted=%d deleted=%d' % (t, moved, deleted))
             con.execute('COMMIT')
         except Exception:
