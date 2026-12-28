@@ -1,0 +1,76 @@
+name: ia-sync
+
+# Trigger: push to this branch with commit message containing
+#   [ia-sync-hf]      -> run the HF job
+#   [ia-sync-filebin] -> run the filebin job
+# (One toggle per commit; the two jobs never run at once, IA uploads
+# stay serial.) GitHub requires workflow_dispatch files to exist on the
+# default branch; on an isolated branch the push toggle is the primary
+# trigger, and after the first run registers the workflow, manual
+# dispatch also works: gh workflow run sync.yml --ref sync -f which=hf
+
+on:
+  push:
+    branches: [sync]
+  workflow_dispatch:
+    inputs:
+      which:
+        description: "which source to sync"
+        required: true
+        default: "hf"
+        type: choice
+        options:
+          - hf
+          - filebin
+      only:
+        description: "substring filter on file name (optional)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ia-sync
+  cancel-in-progress: false
+
+jobs:
+  hf:
+    if: >-
+      ${{
+        (github.event_name == 'workflow_dispatch' && inputs.which == 'hf') ||
+        (github.event_name == 'push' && contains(github.event.head_commit.message, '[ia-sync-hf]'))
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - name: sync HF dataset -> IA S3
+        env:
+          IA_S3_ACCESS: ${{ secrets.IA_S3_ACCESS }}
+          IA_S3_SECRET: ${{ secrets.IA_S3_SECRET }}
+        run: |
+          python3 sync/sync_hf_to_ia.py \
+            --repo yfdyh000/cqmmgo_warcs \
+            --item cqmmgo-warcs-2026 \
+            --only "${{ inputs.only }}"
+
+  filebin:
+    if: >-
+      ${{
+        (github.event_name == 'workflow_dispatch' && inputs.which == 'filebin') ||
+        (github.event_name == 'push' && contains(github.event.head_commit.message, '[ia-sync-filebin]'))
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - name: sync filebin -> IA S3
+        env:
+          IA_S3_ACCESS: ${{ secrets.IA_S3_ACCESS }}
+          IA_S3_SECRET: ${{ secrets.IA_S3_SECRET }}
+          FILEBIN_BINS: ${{ secrets.FILEBIN_BINS }}
+        run: |
+          python3 sync/sync_filebin_to_ia.py \
+            --item cqmmgo-warcs-filebin-2026 \
+            --only "${{ inputs.only }}"
