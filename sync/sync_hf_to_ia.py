@@ -41,6 +41,8 @@ import urllib.request
 
 S3_HOST = "s3.us.archive.org"
 CHUNK = 1024 * 1024
+UP_BLOCK = 4 * 1024 * 1024  # 手工 send 块，与 blocksize 一致
+REPORT_INTERVAL = 10  # 进度/速率行间隔（秒）
 DL_RETRIES, UP_RETRIES, META_RETRIES = 3, 6, 3
 BACKOFF_BASE = 10  # 秒；403 slowdown 再加倍
 TIMEOUT = 120
@@ -198,7 +200,23 @@ def ia_upload(keys, identifier, name, filepath, size, md5hex):
                 "Content-MD5": content_md5,
             }
             with open(filepath, "rb") as f:
-                conn.request("PUT", path, body=f, headers=headers)
+                conn.putrequest("PUT", path)
+                for hk, hv in headers.items():
+                    conn.putheader(hk, hv)
+                conn.endheaders()
+                sent, t0, last = 0, time.time(), time.time()
+                while True:
+                    block = f.read(UP_BLOCK)
+                    if not block:
+                        break
+                    conn.send(block)
+                    sent += len(block)
+                    now = time.time()
+                    if now - last >= REPORT_INTERVAL:
+                        log("  upload %s: %.0f/%.0f MB (%.1f MB/s)"
+                            % (name, sent / 2 ** 20, size / 2 ** 20,
+                               sent / (now - t0) / 2 ** 20))
+                        last = now
                 resp = conn.getresponse()
                 body = resp.read(4096)
             if resp.status == 200:
@@ -248,20 +266,20 @@ def ia_delete(keys, identifier, name):
 
 # ---------- 下载 / 探测 / 磁盘 ----------
 
-def download(url, dest, expect_size=None, expect_sha256=None):
+def download(url, dest, name, expect_size=None, expect_sha256=None):
     last = None
     for attempt in range(1, DL_RETRIES + 1):
         if attempt > 1:
             time.sleep(BACKOFF_BASE * 2 ** (attempt - 2))
         try:
-            return _download_once(url, dest, expect_size, expect_sha256)
+            return _download_once(url, dest, name, expect_size, expect_sha256)
         except Retryable as e:
             last = e
             log("  download retry %d/%d: %s" % (attempt, DL_RETRIES, e))
     raise Fatal("download failed after %d tries: %s" % (DL_RETRIES, last))
 
 
-def _download_once(url, dest, expect_size, expect_sha256):
+def _download_once(url, dest, name, expect_size, expect_sha256):
     try:
         resp = http_open(url)  # urllib 自动跟随 resolve 的 302
     except urllib.error.HTTPError as e:
@@ -271,6 +289,7 @@ def _download_once(url, dest, expect_size, expect_sha256):
     except OSError as e:
         raise Retryable("connect: %s" % str(e)[:120])
     h256, h5, size = hashlib.sha256(), hashlib.md5(), 0
+    t0, last = time.time(), time.time()
     try:
         with open(dest, "wb") as f:
             while True:
@@ -281,6 +300,13 @@ def _download_once(url, dest, expect_size, expect_sha256):
                 h256.update(chunk)
                 h5.update(chunk)
                 size += len(chunk)
+                now = time.time()
+                if now - last >= REPORT_INTERVAL:
+                    log("  download %s: %.0f/%s MB (%.1f MB/s)"
+                        % (name, size / 2 ** 20,
+                           "%.0f" % (expect_size / 2 ** 20) if expect_size else "?",
+                           size / (now - t0) / 2 ** 20))
+                    last = now
     except OSError as e:
         raise Retryable("read/write: %s" % str(e)[:120])
     finally:
@@ -389,7 +415,7 @@ def main():
         for t in selected:
             part = os.path.join(args.workdir, t["name"] + ".part")
             try:
-                size, _, _ = download(t["url"], part, t["size"], t["sha256"])
+                size, _, _ = download(t["url"], part, t["name"], t["size"], t["sha256"])
                 os.remove(part)
                 rows.append(("OK", t["name"], "download+verify ok (%d bytes)" % size))
             except Fatal as e:
@@ -425,7 +451,7 @@ def main():
                 log("  overwrite: IA has %s at %d bytes, will replace with %d"
                     % (name, existing, expect))
             ensure_disk(args.workdir, int((expect or 0) * 1.2) + 64 * 2 ** 20)
-            size, _, md5hex = download(t["url"], part, expect, t["sha256"])
+            size, _, md5hex = download(t["url"], part, t["name"], expect, t["sha256"])
             etag = ia_upload(keys, args.item, name, part, size, md5hex)
             item_files[name] = size
             os.remove(part)
