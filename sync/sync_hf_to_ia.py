@@ -189,6 +189,7 @@ def ia_upload(keys, identifier, name, filepath, size, md5hex):
         conn = None
         try:
             conn = http.client.HTTPSConnection(S3_HOST, timeout=TIMEOUT)
+            conn.blocksize = 4 * 1024 * 1024  # 默认 8KB 在高 RTT 单流上把吞吐压到 ~0.5MB/s
             # item 已存在：不带任何 x-archive-meta-* 头（覆盖风险），不带
             # keep-old-files（同名异 size 允许覆盖）
             headers = {

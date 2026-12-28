@@ -197,6 +197,7 @@ def ia_upload(keys, identifier, name, filepath, size, md5hex, create_headers=Non
         conn = None
         try:
             conn = http.client.HTTPSConnection(S3_HOST, timeout=TIMEOUT)
+            conn.blocksize = 4 * 1024 * 1024  # 默认 8KB 在高 RTT 单流上把吞吐压到 ~0.5MB/s
             headers = {
                 "Authorization": "LOW %s:%s" % (keys["access"], keys["secret"]),
                 "Content-Length": str(size),
